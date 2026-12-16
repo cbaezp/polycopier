@@ -9,7 +9,7 @@ use polymarket_client_sdk::clob::types::request::BalanceAllowanceRequest;
 use polymarket_client_sdk::clob::types::Side as SdkSide;
 use polymarket_client_sdk::clob::types::SignatureType;
 use polymarket_client_sdk::clob::{Client as ClobClient, Config as ClobConfig};
-use polymarket_client_sdk::types::U256;
+use polymarket_client_sdk::types::{B256, U256};
 use rust_decimal::Decimal;
 use std::future::Future;
 use std::str::FromStr;
@@ -28,6 +28,62 @@ use polymarket_client_sdk::auth::Normal;
 
 pub type AuthedClobClient = ClobClient<Authenticated<Normal>>;
 
+const BUILDER_CODE_ENV_VARS: [&str; 2] = ["POLYMARKET_BUILDER_CODE", "POLY_BUILDER_CODE"];
+
+/// Validate and parse an optional 32-byte hex Polymarket Builder Program code.
+///
+/// Returns `None` silently when unset or blank, and logs a warning while
+/// returning `None` when malformed or all-zero.
+pub fn parse_optional_builder_code(raw: Option<&str>) -> Option<B256> {
+    let cleaned = raw?.trim().trim_matches('"').trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    let hex_body = cleaned
+        .strip_prefix("0x")
+        .or_else(|| cleaned.strip_prefix("0X"))
+        .unwrap_or(cleaned);
+
+    if hex_body.len() != 64 || !hex_body.chars().all(|c| c.is_ascii_hexdigit()) {
+        tracing::warn!("Ignoring invalid Polymarket builder code (expected 32-byte hex string)");
+        return None;
+    }
+
+    match B256::from_str(&format!("0x{hex_body}")) {
+        Ok(code) if code == B256::ZERO => {
+            tracing::warn!("Ignoring all-zero Polymarket builder code");
+            None
+        }
+        Ok(code) => Some(code),
+        Err(_) => {
+            tracing::warn!("Ignoring unparseable Polymarket builder code");
+            None
+        }
+    }
+}
+
+/// Build a Polymarket CLOB `Config` with an optional parsed builder code string.
+pub fn build_clob_config_with_builder_code(raw: Option<&str>) -> ClobConfig {
+    if let Some(code) = parse_optional_builder_code(raw) {
+        ClobConfig::builder().builder_code(code).build()
+    } else {
+        ClobConfig::default()
+    }
+}
+
+/// Build a Polymarket CLOB `Config` reading optional `POLYMARKET_BUILDER_CODE`
+/// (with `POLY_BUILDER_CODE` fallback) from process environment.
+pub fn build_clob_config() -> ClobConfig {
+    let raw = BUILDER_CODE_ENV_VARS.iter().find_map(|key| {
+        std::env::var(key)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    });
+    build_clob_config_with_builder_code(raw.as_deref())
+}
+
 pub async fn build_order_submitter(
     config: &Config,
 ) -> Result<(OrderSubmitter, BalanceFetcher, AuthedClobClient)> {
@@ -35,7 +91,7 @@ pub async fn build_order_submitter(
     let funder = Address::from_str(&config.funder_address)?;
 
     // Connect directly to CLOB and authenticate automatically
-    let clob = ClobClient::new("https://clob.polymarket.com", ClobConfig::default())?
+    let clob = ClobClient::new("https://clob.polymarket.com", build_clob_config())?
         .authentication_builder(&signer)
         .funder(funder)
         .signature_type(SignatureType::Proxy) // Magic/email wallet; use GnosisSafe for browser wallet
@@ -146,7 +202,7 @@ pub async fn build_sim_order_submitter(
     let signer = LocalSigner::from_str(&config.private_key)?.with_chain_id(Some(config.chain_id));
     let funder = Address::from_str(&config.funder_address)?;
 
-    let clob = ClobClient::new("https://clob.polymarket.com", ClobConfig::default())?
+    let clob = ClobClient::new("https://clob.polymarket.com", build_clob_config())?
         .authentication_builder(&signer)
         .funder(funder)
         .signature_type(SignatureType::Proxy)
